@@ -1,0 +1,14 @@
+[project]
+name = "kubernetes-volumes"
+version = "0.1.0"
+description = "Overview of PersistentVolumeClaims/PersistentVolumes per namespace and whether they're healthy"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "kubernetes>=36.0.3",
+]
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.411",
+]
