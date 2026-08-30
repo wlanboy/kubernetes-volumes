@@ -15,7 +15,6 @@ from kubectl import get_namespaces, load_config
 from volumes import (
     ClusterContext,
     NamespaceVolumeReport,
-    PVCInfo,
     PVInfo,
     build_namespace_report,
     get_persistent_volumes,
@@ -32,14 +31,6 @@ def _fetch_with_warning(label: str, fetch: Callable[[], _T], fallback: _T) -> _T
     except (ApiException, urllib3.exceptions.HTTPError) as e:
         print(f"Warning: could not list {label}: {e}", file=sys.stderr)
         return fallback
-
-
-def _pvc_status_cell(pvc: PVCInfo) -> str:
-    if pvc.problems:
-        return "; ".join(pvc.problems)
-    if pvc.notes:
-        return "(info) " + "; ".join(pvc.notes)
-    return "OK"
 
 
 def _format_table(rows: list[tuple[str, ...]], headers: tuple[str, ...]) -> str:
@@ -70,13 +61,13 @@ def _print_pvc_table(
             row = (
                 *base,
                 pvc.name,
-                "Terminating" if pvc.is_terminating else pvc.phase,
+                pvc.display_phase,
                 pvc.volume_name or "-",
                 pvc.storage_class or "-",
                 pvc.requested_capacity or "-",
                 pvc.actual_capacity or "-",
                 ",".join(pvc.access_modes) or "-",
-                _pvc_status_cell(pvc),
+                pvc.status_cell,
             )
             rows.append(row)
 
@@ -142,7 +133,7 @@ def _count_problems(reports: list[NamespaceVolumeReport], pvs: list[PVInfo], *, 
     return count
 
 
-def main() -> int:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Show PersistentVolumeClaims/PersistentVolumes in a namespace (or every "
                     "reachable namespace) and flag ones that look unhealthy.",
@@ -179,7 +170,27 @@ def main() -> int:
         action="store_true",
         help="Enable debug logging, e.g. for API calls that were skipped due to errors.",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def _print_report(
+    reports: list[NamespaceVolumeReport], pvs: list[PVInfo], *, namespace: str | None, problems_only: bool,
+) -> None:
+    _print_pvc_table(reports, show_namespace_column=namespace is None, problems_only=problems_only)
+    _print_pv_problems(pvs, namespace=namespace)
+    _print_pod_volume_problems(reports)
+    _print_events(reports)
+    _print_fetch_errors(reports)
+
+    total_problems = _count_problems(reports, pvs, namespace=namespace)
+    if total_problems == 0:
+        print("\nAll volumes look OK.")
+    else:
+        print(f"\n{total_problems} problem(s) found.")
+
+
+def main() -> int:
+    args = _build_arg_parser().parse_args()
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.WARNING,
@@ -218,20 +229,7 @@ def main() -> int:
         for ns in namespaces
     ]
 
-    _print_pvc_table(
-        reports, show_namespace_column=args.namespace is None, problems_only=args.problems_only,
-    )
-
-    _print_pv_problems(pvs, namespace=args.namespace)
-    _print_pod_volume_problems(reports)
-    _print_events(reports)
-    _print_fetch_errors(reports)
-
-    total_problems = _count_problems(reports, pvs, namespace=args.namespace)
-    if total_problems == 0:
-        print("\nAll volumes look OK.")
-    else:
-        print(f"\n{total_problems} problem(s) found.")
+    _print_report(reports, pvs, namespace=args.namespace, problems_only=args.problems_only)
 
     return 0
 

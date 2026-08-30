@@ -127,6 +127,18 @@ class PVCInfo:
     # WaitForFirstConsumer StorageClass with no Pod using it yet is expected.
     notes: list[str] = field(default_factory=list)
 
+    @property
+    def display_phase(self) -> str:
+        return "Terminating" if self.is_terminating else self.phase
+
+    @property
+    def status_cell(self) -> str:
+        if self.problems:
+            return "; ".join(self.problems)
+        if self.notes:
+            return "(info) " + "; ".join(self.notes)
+        return "OK"
+
 
 @dataclass
 class PVInfo:
@@ -209,18 +221,17 @@ def get_persistent_volumes() -> list[PVInfo]:
     return [_build_pv_info(pv) for pv in (pv_list.items or []) if pv.metadata and pv.metadata.name]
 
 
-def _build_pv_info(pv: V1PersistentVolume) -> PVInfo:
+def _map_pv(pv: V1PersistentVolume) -> PVInfo:
+    """Translate a raw V1PersistentVolume into a PVInfo. No problem detection —
+    only mapping of API fields, so a change to the API shape only touches this."""
     assert pv.metadata and pv.metadata.name
     spec = pv.spec
     status = pv.status
     claim_ref = spec.claim_ref if spec else None
-    phase = _parse_phase(PVPhase, status.phase if status else None)
-    capacity = (spec.capacity or {}).get("storage") if spec else None
-
-    info = PVInfo(
+    return PVInfo(
         name=pv.metadata.name,
-        phase=phase,
-        capacity=capacity,
+        phase=_parse_phase(PVPhase, status.phase if status else None),
+        capacity=(spec.capacity or {}).get("storage") if spec else None,
         access_modes=list(spec.access_modes or []) if spec else [],
         reclaim_policy=spec.persistent_volume_reclaim_policy if spec else None,
         storage_class=spec.storage_class_name if spec else None,
@@ -228,19 +239,28 @@ def _build_pv_info(pv: V1PersistentVolume) -> PVInfo:
         claim_name=claim_ref.name if claim_ref else None,
     )
 
-    if phase == PVPhase.RELEASED:
+
+def _detect_pv_problems(info: PVInfo, *, status_message: str | None) -> list[str]:
+    """Business rules for when a PersistentVolume looks unhealthy — independent
+    of how a PVInfo was obtained."""
+    problems: list[str] = []
+    if info.phase == PVPhase.RELEASED:
         if info.reclaim_policy == "Retain":
-            info.problems.append(
+            problems.append(
                 "Released — claim deleted, data retained; needs manual cleanup or reuse",
             )
         else:
-            info.problems.append(
+            problems.append(
                 f"Released and stuck — expected automatic reclaim ({info.reclaim_policy or 'unknown policy'})",
             )
-    elif phase == PVPhase.FAILED:
-        detail = (status.message if status else None) or "no message provided"
-        info.problems.append(f"Failed — {detail}")
+    elif info.phase == PVPhase.FAILED:
+        problems.append(f"Failed — {status_message or 'no message provided'}")
+    return problems
 
+
+def _build_pv_info(pv: V1PersistentVolume) -> PVInfo:
+    info = _map_pv(pv)
+    info.problems = _detect_pv_problems(info, status_message=pv.status.message if pv.status else None)
     return info
 
 
@@ -262,82 +282,102 @@ def get_persistent_volume_claims(
     ]
 
 
-def _build_pvc_info(
-    pvc: V1PersistentVolumeClaim, *, cluster: ClusterContext, claimed_pvc_names: set[str] | None,
-) -> PVCInfo:
+def _map_pvc(pvc: V1PersistentVolumeClaim) -> PVCInfo:
+    """Translate a raw V1PersistentVolumeClaim into a PVCInfo. No problem
+    detection — only mapping of API fields, so a change to the API shape
+    only touches this."""
     assert pvc.metadata and pvc.metadata.name and pvc.metadata.namespace
     spec = pvc.spec
     status = pvc.status
-    phase = _parse_phase(PVCPhase, status.phase if status else None)
-    storage_class = spec.storage_class_name if spec else None
     requested = None
     if spec and spec.resources and spec.resources.requests:
         requested = spec.resources.requests.get("storage")
-    actual = (status.capacity or {}).get("storage") if status else None
-    is_terminating = pvc.metadata.deletion_timestamp is not None
-
-    info = PVCInfo(
+    return PVCInfo(
         name=pvc.metadata.name,
         namespace=pvc.metadata.namespace,
-        phase=phase,
+        phase=_parse_phase(PVCPhase, status.phase if status else None),
         volume_name=spec.volume_name if spec else None,
-        storage_class=storage_class,
+        storage_class=spec.storage_class_name if spec else None,
         requested_capacity=requested,
-        actual_capacity=actual,
+        actual_capacity=(status.capacity or {}).get("storage") if status else None,
         access_modes=list((status.access_modes if status else None) or (spec.access_modes if spec else None) or []),
-        is_terminating=is_terminating,
+        is_terminating=pvc.metadata.deletion_timestamp is not None,
     )
 
-    if is_terminating:
-        info.problems.append("Terminating — stuck (still referenced by a Pod, or a finalizer is blocking deletion)")
+
+def _detect_pvc_problems(
+    info: PVCInfo, *, requested_access_modes: set[str], cluster: ClusterContext,
+    claimed_pvc_names: set[str] | None,
+) -> tuple[list[str], list[str]]:
+    """Business rules for when a PersistentVolumeClaim looks unhealthy —
+    independent of how a PVCInfo was obtained. Returns (problems, notes)."""
+    problems: list[str] = []
+    notes: list[str] = []
+
+    if info.is_terminating:
+        problems.append("Terminating — stuck (still referenced by a Pod, or a finalizer is blocking deletion)")
 
     # A PVC with no storageClassName falls back to the cluster's default StorageClass.
-    effective_sc_name = storage_class or next(
+    effective_sc_name = info.storage_class or next(
         (name for name, sc in cluster.storage_classes.items() if sc.is_default), None,
     )
     sc_info = cluster.storage_classes.get(effective_sc_name) if effective_sc_name else None
 
-    if phase == PVCPhase.PENDING:
-        if storage_class and sc_info is None:
-            info.problems.append(f"Pending — StorageClass '{storage_class}' does not exist in the cluster")
+    if info.phase == PVCPhase.PENDING:
+        if info.storage_class and sc_info is None:
+            problems.append(f"Pending — StorageClass '{info.storage_class}' does not exist in the cluster")
         elif (
             sc_info and sc_info.volume_binding_mode == "WaitForFirstConsumer"
             and claimed_pvc_names is not None and info.name not in claimed_pvc_names
         ):
-            info.notes.append(
+            notes.append(
                 "Pending — waiting for first consumer (StorageClass uses WaitForFirstConsumer, "
                 "no Pod references this PVC yet)",
             )
         else:
-            info.problems.append("Pending — no matching PersistentVolume bound yet")
-    elif phase == PVCPhase.LOST:
-        info.problems.append("Lost — the bound PersistentVolume no longer exists")
-    elif phase == PVCPhase.BOUND and info.volume_name:
+            problems.append("Pending — no matching PersistentVolume bound yet")
+    elif info.phase == PVCPhase.LOST:
+        problems.append("Lost — the bound PersistentVolume no longer exists")
+    elif info.phase == PVCPhase.BOUND and info.volume_name:
         pv = cluster.pv_by_name.get(info.volume_name)
         if pv is None:
-            info.problems.append(f"Bound to PersistentVolume '{info.volume_name}' which no longer exists")
+            problems.append(f"Bound to PersistentVolume '{info.volume_name}' which no longer exists")
         else:
-            requested_modes = set(spec.access_modes or []) if spec else set()
             actual_modes = set(pv.access_modes)
-            if requested_modes and not requested_modes.issubset(actual_modes):
-                info.problems.append(
-                    f"AccessMode mismatch: PVC requests {sorted(requested_modes)}, "
+            if requested_access_modes and not requested_access_modes.issubset(actual_modes):
+                problems.append(
+                    f"AccessMode mismatch: PVC requests {sorted(requested_access_modes)}, "
                     f"PV '{info.volume_name}' provides {sorted(actual_modes)}",
                 )
 
-    if requested and actual:
-        req_bytes = _parse_quantity(requested)
-        act_bytes = _parse_quantity(actual)
+    if info.requested_capacity and info.actual_capacity:
+        req_bytes = _parse_quantity(info.requested_capacity)
+        act_bytes = _parse_quantity(info.actual_capacity)
         if req_bytes is not None and act_bytes is not None and req_bytes > act_bytes:
             allow_expansion = sc_info.allow_volume_expansion if sc_info else False
             if allow_expansion:
-                info.problems.append(f"Resize in progress: requested {requested}, current capacity {actual}")
+                problems.append(
+                    f"Resize in progress: requested {info.requested_capacity}, "
+                    f"current capacity {info.actual_capacity}",
+                )
             else:
-                info.problems.append(
-                    f"Resize requested ({requested}) but StorageClass "
-                    f"'{storage_class or '(none)'}' does not allow volume expansion",
+                problems.append(
+                    f"Resize requested ({info.requested_capacity}) but StorageClass "
+                    f"'{info.storage_class or '(none)'}' does not allow volume expansion",
                 )
 
+    return problems, notes
+
+
+def _build_pvc_info(
+    pvc: V1PersistentVolumeClaim, *, cluster: ClusterContext, claimed_pvc_names: set[str] | None,
+) -> PVCInfo:
+    info = _map_pvc(pvc)
+    requested_access_modes = set(pvc.spec.access_modes or []) if pvc.spec else set()
+    info.problems, info.notes = _detect_pvc_problems(
+        info, requested_access_modes=requested_access_modes,
+        cluster=cluster, claimed_pvc_names=claimed_pvc_names,
+    )
     return info
 
 
