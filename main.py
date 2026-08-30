@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from typing import Callable, TypeVar
 
 import urllib3
 from kubernetes.client.rest import ApiException
@@ -12,6 +13,7 @@ from kubernetes.config import ConfigException
 
 from kubectl import get_namespaces, load_config
 from volumes import (
+    ClusterContext,
     NamespaceVolumeReport,
     PVCInfo,
     PVInfo,
@@ -19,6 +21,17 @@ from volumes import (
     get_persistent_volumes,
     get_storage_classes,
 )
+
+
+_T = TypeVar("_T")
+
+
+def _fetch_with_warning(label: str, fetch: Callable[[], _T], fallback: _T) -> _T:
+    try:
+        return fetch()
+    except (ApiException, urllib3.exceptions.HTTPError) as e:
+        print(f"Warning: could not list {label}: {e}", file=sys.stderr)
+        return fallback
 
 
 def _pvc_status_cell(pvc: PVCInfo) -> str:
@@ -77,19 +90,23 @@ def _print_pvc_table(
     print(_format_table(rows, headers))
 
 
+def _print_section(header: str, lines: list[str]) -> None:
+    if lines:
+        print(f"\n{header}:")
+        print("\n".join(lines))
+
+
 def _print_pv_problems(pvs: list[PVInfo], *, namespace: str | None) -> None:
     relevant = [
         pv for pv in pvs
         if pv.problems and (namespace is None or pv.claim_namespace == namespace)
     ]
-    if not relevant:
-        return
-    print("\nPersistentVolume problems:")
+    lines = []
     for pv in sorted(relevant, key=lambda p: p.name):
         claim = f" (claim: {pv.claim_namespace}/{pv.claim_name})" if pv.claim_name else ""
         details = f" [{pv.capacity or '?'}, storageclass={pv.storage_class or '-'}]"
-        for problem in pv.problems:
-            print(f"  {pv.name}{claim}{details}: {problem}")
+        lines.extend(f"  {pv.name}{claim}{details}: {problem}" for problem in pv.problems)
+    _print_section("PersistentVolume problems", lines)
 
 
 def _print_pod_volume_problems(reports: list[NamespaceVolumeReport]) -> None:
@@ -98,9 +115,7 @@ def _print_pod_volume_problems(reports: list[NamespaceVolumeReport]) -> None:
         for r in reports
         for p in r.pod_volume_problems
     ]
-    if lines:
-        print("\nPod volume reference problems:")
-        print("\n".join(lines))
+    _print_section("Pod volume reference problems", lines)
 
 
 def _print_events(reports: list[NamespaceVolumeReport]) -> None:
@@ -109,16 +124,12 @@ def _print_events(reports: list[NamespaceVolumeReport]) -> None:
         for r in reports
         for e in r.events
     ]
-    if lines:
-        print("\nVolume-related warning events:")
-        print("\n".join(lines))
+    _print_section("Volume-related warning events", lines)
 
 
 def _print_fetch_errors(reports: list[NamespaceVolumeReport]) -> None:
     lines = [f"  {r.namespace}: {err}" for r in reports for err in r.fetch_errors]
-    if lines:
-        print("\nFetch errors:")
-        print("\n".join(lines))
+    _print_section("Fetch errors", lines)
 
 
 def _count_problems(reports: list[NamespaceVolumeReport], pvs: list[PVInfo], *, namespace: str | None) -> int:
@@ -182,18 +193,9 @@ def main() -> int:
         print(f"Error: could not load Kubernetes configuration: {e}", file=sys.stderr)
         return 1
 
-    try:
-        storage_classes = get_storage_classes()
-    except (ApiException, urllib3.exceptions.HTTPError) as e:
-        print(f"Warning: could not list StorageClasses: {e}", file=sys.stderr)
-        storage_classes = {}
-
-    try:
-        pvs = get_persistent_volumes()
-    except (ApiException, urllib3.exceptions.HTTPError) as e:
-        print(f"Warning: could not list PersistentVolumes: {e}", file=sys.stderr)
-        pvs = []
-    pv_by_name = {pv.name: pv for pv in pvs}
+    storage_classes = _fetch_with_warning("StorageClasses", get_storage_classes, {})
+    pvs = _fetch_with_warning("PersistentVolumes", get_persistent_volumes, [])
+    cluster = ClusterContext(pv_by_name={pv.name: pv for pv in pvs}, storage_classes=storage_classes)
 
     if args.namespace is not None:
         namespaces = [args.namespace]
@@ -210,7 +212,7 @@ def main() -> int:
 
     reports = [
         build_namespace_report(
-            ns, pv_by_name=pv_by_name, storage_classes=storage_classes,
+            ns, cluster=cluster,
             include_events=not args.no_events, include_pod_checks=not args.no_pod_checks,
         )
         for ns in namespaces

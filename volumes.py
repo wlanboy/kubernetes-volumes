@@ -9,7 +9,8 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import cast
+from enum import StrEnum
+from typing import TypeVar, cast
 
 import urllib3
 from kubernetes import client
@@ -72,6 +73,37 @@ def _parse_quantity(value: str) -> float | None:
 # Data models
 # ---------------------------------------------------------------------------
 
+class PVCPhase(StrEnum):
+    """PersistentVolumeClaim status.phase values."""
+    PENDING = "Pending"
+    BOUND = "Bound"
+    LOST = "Lost"
+    UNKNOWN = "Unknown"
+
+
+class PVPhase(StrEnum):
+    """PersistentVolume status.phase values."""
+    PENDING = "Pending"
+    AVAILABLE = "Available"
+    BOUND = "Bound"
+    RELEASED = "Released"
+    FAILED = "Failed"
+    UNKNOWN = "Unknown"
+
+
+_PhaseT = TypeVar("_PhaseT", PVCPhase, PVPhase)
+
+
+def _parse_phase(phase_cls: type[_PhaseT], raw: str | None) -> _PhaseT:
+    """Coerce an API status.phase string into its enum, falling back to
+    UNKNOWN for an empty or (e.g. future-Kubernetes-version) unrecognized
+    value rather than raising — phase feeds only best-effort problem detection."""
+    try:
+        return phase_cls(raw) if raw else phase_cls.UNKNOWN
+    except ValueError:
+        return phase_cls.UNKNOWN
+
+
 @dataclass
 class StorageClassInfo:
     allow_volume_expansion: bool
@@ -83,7 +115,7 @@ class StorageClassInfo:
 class PVCInfo:
     name: str
     namespace: str
-    phase: str
+    phase: PVCPhase
     volume_name: str | None
     storage_class: str | None
     requested_capacity: str | None
@@ -99,7 +131,7 @@ class PVCInfo:
 @dataclass
 class PVInfo:
     name: str
-    phase: str
+    phase: PVPhase
     capacity: str | None
     access_modes: list[str]
     reclaim_policy: str | None
@@ -138,6 +170,14 @@ class NamespaceVolumeReport:
     fetch_errors: list[str] = field(default_factory=list)
 
 
+@dataclass
+class ClusterContext:
+    """Cluster-scoped lookups needed to interpret namespaced PVCs: which
+    PersistentVolume a claim is bound to, and the StorageClass it uses."""
+    pv_by_name: dict[str, PVInfo]
+    storage_classes: dict[str, StorageClassInfo]
+
+
 # ---------------------------------------------------------------------------
 # Collection
 # ---------------------------------------------------------------------------
@@ -174,7 +214,7 @@ def _build_pv_info(pv: V1PersistentVolume) -> PVInfo:
     spec = pv.spec
     status = pv.status
     claim_ref = spec.claim_ref if spec else None
-    phase = (status.phase if status else None) or "Unknown"
+    phase = _parse_phase(PVPhase, status.phase if status else None)
     capacity = (spec.capacity or {}).get("storage") if spec else None
 
     info = PVInfo(
@@ -188,7 +228,7 @@ def _build_pv_info(pv: V1PersistentVolume) -> PVInfo:
         claim_name=claim_ref.name if claim_ref else None,
     )
 
-    if phase == "Released":
+    if phase == PVPhase.RELEASED:
         if info.reclaim_policy == "Retain":
             info.problems.append(
                 "Released — claim deleted, data retained; needs manual cleanup or reuse",
@@ -197,7 +237,7 @@ def _build_pv_info(pv: V1PersistentVolume) -> PVInfo:
             info.problems.append(
                 f"Released and stuck — expected automatic reclaim ({info.reclaim_policy or 'unknown policy'})",
             )
-    elif phase == "Failed":
+    elif phase == PVPhase.FAILED:
         detail = (status.message if status else None) or "no message provided"
         info.problems.append(f"Failed — {detail}")
 
@@ -205,8 +245,7 @@ def _build_pv_info(pv: V1PersistentVolume) -> PVInfo:
 
 
 def get_persistent_volume_claims(
-    namespace: str, *, pv_by_name: dict[str, PVInfo], storage_classes: dict[str, StorageClassInfo],
-    claimed_pvc_names: set[str] | None,
+    namespace: str, *, cluster: ClusterContext, claimed_pvc_names: set[str] | None,
 ) -> list[PVCInfo]:
     """``claimed_pvc_names`` is the set of PVC names some Pod in the namespace
     references, or None if Pod visibility wasn't available (e.g. --no-pod-checks) —
@@ -217,22 +256,19 @@ def get_persistent_volume_claims(
         v1.list_namespaced_persistent_volume_claim(namespace, _request_timeout=_REQUEST_TIMEOUT),
     )
     return [
-        _build_pvc_info(
-            pvc, pv_by_name=pv_by_name, storage_classes=storage_classes, claimed_pvc_names=claimed_pvc_names,
-        )
+        _build_pvc_info(pvc, cluster=cluster, claimed_pvc_names=claimed_pvc_names)
         for pvc in (pvc_list.items or [])
         if pvc.metadata and pvc.metadata.name and pvc.metadata.namespace
     ]
 
 
 def _build_pvc_info(
-    pvc: V1PersistentVolumeClaim, *, pv_by_name: dict[str, PVInfo],
-    storage_classes: dict[str, StorageClassInfo], claimed_pvc_names: set[str] | None,
+    pvc: V1PersistentVolumeClaim, *, cluster: ClusterContext, claimed_pvc_names: set[str] | None,
 ) -> PVCInfo:
     assert pvc.metadata and pvc.metadata.name and pvc.metadata.namespace
     spec = pvc.spec
     status = pvc.status
-    phase = (status.phase if status else None) or "Unknown"
+    phase = _parse_phase(PVCPhase, status.phase if status else None)
     storage_class = spec.storage_class_name if spec else None
     requested = None
     if spec and spec.resources and spec.resources.requests:
@@ -257,11 +293,11 @@ def _build_pvc_info(
 
     # A PVC with no storageClassName falls back to the cluster's default StorageClass.
     effective_sc_name = storage_class or next(
-        (name for name, sc in storage_classes.items() if sc.is_default), None,
+        (name for name, sc in cluster.storage_classes.items() if sc.is_default), None,
     )
-    sc_info = storage_classes.get(effective_sc_name) if effective_sc_name else None
+    sc_info = cluster.storage_classes.get(effective_sc_name) if effective_sc_name else None
 
-    if phase == "Pending":
+    if phase == PVCPhase.PENDING:
         if storage_class and sc_info is None:
             info.problems.append(f"Pending — StorageClass '{storage_class}' does not exist in the cluster")
         elif (
@@ -274,10 +310,10 @@ def _build_pvc_info(
             )
         else:
             info.problems.append("Pending — no matching PersistentVolume bound yet")
-    elif phase == "Lost":
+    elif phase == PVCPhase.LOST:
         info.problems.append("Lost — the bound PersistentVolume no longer exists")
-    elif phase == "Bound" and info.volume_name:
-        pv = pv_by_name.get(info.volume_name)
+    elif phase == PVCPhase.BOUND and info.volume_name:
+        pv = cluster.pv_by_name.get(info.volume_name)
         if pv is None:
             info.problems.append(f"Bound to PersistentVolume '{info.volume_name}' which no longer exists")
         else:
@@ -394,7 +430,7 @@ def get_pod_volume_problems(namespace: str, *, pods: list[V1Pod], pvc_names: set
 
 
 def build_namespace_report(
-    namespace: str, *, pv_by_name: dict[str, PVInfo], storage_classes: dict[str, StorageClassInfo],
+    namespace: str, *, cluster: ClusterContext,
     include_events: bool = True, include_pod_checks: bool = True,
 ) -> NamespaceVolumeReport:
     report = NamespaceVolumeReport(namespace=namespace)
@@ -415,7 +451,7 @@ def build_namespace_report(
 
     try:
         report.pvcs = get_persistent_volume_claims(
-            namespace, pv_by_name=pv_by_name, storage_classes=storage_classes,
+            namespace, cluster=cluster,
             claimed_pvc_names=claimed_pvc_names(pods) if pod_visibility else None,
         )
     except (ApiException, urllib3.exceptions.HTTPError) as e:
