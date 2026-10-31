@@ -10,7 +10,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TypeVar, cast
+from typing import cast
 
 import urllib3
 from kubernetes import client
@@ -26,7 +26,7 @@ from kubernetes.client import (
     V1SecretList,
     V1StorageClassList,
 )
-from kubernetes.client.rest import ApiException
+from kubernetes.client.exceptions import ApiException
 
 from kubectl import _REQUEST_TIMEOUT, _error_reason
 
@@ -91,10 +91,7 @@ class PVPhase(StrEnum):
     UNKNOWN = "Unknown"
 
 
-_PhaseT = TypeVar("_PhaseT", PVCPhase, PVPhase)
-
-
-def _parse_phase(phase_cls: type[_PhaseT], raw: str | None) -> _PhaseT:
+def _parse_phase[PhaseT: (PVCPhase, PVPhase)](phase_cls: type[PhaseT], raw: str | None) -> PhaseT:
     """Coerce an API status.phase string into its enum, falling back to
     UNKNOWN for an empty or (e.g. future-Kubernetes-version) unrecognized
     value rather than raising — phase feeds only best-effort problem detection."""

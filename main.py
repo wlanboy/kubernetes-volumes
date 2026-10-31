@@ -5,10 +5,10 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from typing import Callable, TypeVar
+from collections.abc import Callable
 
 import urllib3
-from kubernetes.client.rest import ApiException
+from kubernetes.client.exceptions import ApiException
 from kubernetes.config import ConfigException
 
 from kubectl import get_namespaces, load_config
@@ -22,10 +22,7 @@ from volumes import (
 )
 
 
-_T = TypeVar("_T")
-
-
-def _fetch_with_warning(label: str, fetch: Callable[[], _T], fallback: _T) -> _T:
+def _fetch_with_warning[T](label: str, fetch: Callable[[], T], fallback: T) -> T:
     try:
         return fetch()
     except (ApiException, urllib3.exceptions.HTTPError) as e:

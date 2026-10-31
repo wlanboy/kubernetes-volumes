@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import logging
+from typing import cast
 
 import urllib3
 from kubernetes import client, config
 from kubernetes.client import V1NamespaceList
-from typing import cast
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ def load_config(*, verify_ssl: bool = True) -> None:
 def get_namespaces() -> list[str]:
     v1 = client.CoreV1Api()
     ns_list = cast(V1NamespaceList, v1.list_namespace(_request_timeout=_REQUEST_TIMEOUT))
-    return [ns.metadata.name for ns in (ns_list.items or [])]
+    return [ns.metadata.name for ns in (ns_list.items or []) if ns.metadata and ns.metadata.name]
 
 
 def _error_reason(e: Exception) -> str:
