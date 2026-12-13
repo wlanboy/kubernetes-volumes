@@ -435,8 +435,8 @@ sleep 15
 
 echo
 echo "==> Done. Run the tool against the test namespace with:"
-echo "    .venv/bin/python main.py -n $NAMESPACE"
-echo "    .venv/bin/python main.py -n $NAMESPACE --problems-only"
+echo "    uv run main.py -n $NAMESPACE"
+echo "    uv run main.py -n $NAMESPACE --problems-only"
 echo
 echo "Expected findings (problems, not counting the two info-only good cases):"
 echo "  - pvc-bad-missing-sc:      Pending, StorageClass does not exist"
@@ -446,7 +446,7 @@ echo "  - pvc-bad-lost:            Lost"
 echo "  - pv-static-for-lost:      gone (deleted to force the Lost state above)"
 echo "  - a Released PersistentVolume (claim: $NAMESPACE/pvc-src-for-released)"
 echo "  - pvc-bad-terminating:     stuck Terminating"
-echo "  - pvc-bad-resize-stuck:    Resize requested (40Mi) but not reflected in capacity (20Mi)"
+echo "  - pvc-bad-resize-stuck:    Resize requested but no resizer is acting on it (40Mi requested, 20Mi current)"
 echo "  - pod-bad-missing-cm:      referenced ConfigMap not found (+ FailedMount event)"
 echo "  - pod-bad-missing-secret:  referenced Secret not found (+ FailedMount event)"
 echo "  - pod-bad-missing-pvc:     referenced PersistentVolumeClaim not found"
