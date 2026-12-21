@@ -32,7 +32,7 @@ idna==3.22
     #   yarl
 kubernetes==37.0.3
     # via kubernetes-volumes
-multidict==7.2.1
+multidict==7.3.0
     # via
     #   aiohttp
     #   yarl
@@ -50,7 +50,7 @@ pydantic-core==2.50.5
     # via pydantic
 python-dateutil==4.0.0
     # via kubernetes
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via kubernetes
 requests==2.34.2
     # via
@@ -68,7 +68,7 @@ typing-inspection==0.4.5
     # via pydantic
 tzdata==2026.6
     # via python-dateutil
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   kubernetes
     #   requests
