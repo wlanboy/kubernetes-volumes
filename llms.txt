@@ -1,0 +1,33 @@
+# kubernetes-volumes
+
+> Kommandozeilen-Tool, das PersistentVolumeClaims und die gebundenen PersistentVolumes eines Namespace oder aller erreichbaren Namespaces anzeigt und ungesunde Ressourcen markiert.
+
+Geprüft werden hängende `Pending`-, `Lost`- und `Terminating`-PVCs, `Released`- und `Failed`-PVs, Access-Mode-Mismatches zwischen PVC und PV, fehlgeschlagene oder nicht bearbeitete Resize-Anfragen, Pod-Volumes mit Verweis auf fehlende ConfigMaps, Secrets oder PVCs sowie Warning-Events wie `FailedMount` oder `ProvisioningFailed`. Das Tool funktioniert mit Kubernetes und OpenShift und liest nur.
+
+Voraussetzungen: Python >= 3.14 und eine gültige Kubernetes-Konfiguration (kubeconfig). Ohne `-n` listet das Tool jede Ressourcenart clusterweit und fällt bei fehlenden Rechten auf Abfragen pro Namespace zurück. Fehlen Rechte auf StorageClasses oder PersistentVolumes, überspringt es die abhängigen Prüfungen und nennt sie unter „Fetch errors“. Von Secrets und ConfigMaps liest es nur die Metadaten. `--no-events` und `--no-pod-checks` sparen die Rechte für Events bzw. Pods, ConfigMaps und Secrets.
+
+Start mit `uv run main.py`. Nach `uv tool install .` steht das Tool als `kubernetes-volumes` bereit.
+
+## Dokumentation
+
+- [README](https://github.com/wlanboy/kubernetes-volumes/blob/main/README.md): Prüfungen, Verwendung, Exit-Codes, Rechte, Testskripte und Modulübersicht
+
+## Befehle
+
+`uv run main.py [-n NAMESPACE] [-o text|json] [--problems-only] [--no-events] [--no-pod-checks] [--insecure-skip-tls-verify] [-v]`
+
+- `-n`, `--namespace NAMESPACE`: nur diesen Namespace prüfen, ohne Angabe alle Namespaces
+- `-o`, `--output text|json`: Ausgabeformat, Standard `text`
+- `--problems-only`: nur PVCs mit erkanntem Problem anzeigen
+- `--no-events`: keine Warning-Events abrufen, braucht kein `list events`
+- `--no-pod-checks`: Pod-Volumes nicht gegen ConfigMaps, Secrets und PVCs prüfen, braucht kein `list pods/configmaps/secrets`
+- `--insecure-skip-tls-verify`: TLS-Zertifikatsprüfung gegenüber dem API-Server abschalten
+- `-v`, `--verbose`: Debug-Logging, z. B. für übersprungene API-Aufrufe
+
+Exit-Codes: 0 alles in Ordnung, 1 mindestens ein Problem gefunden, 2 Fehler (z. B. keine Konfiguration oder keine Namespaces ermittelbar), 3 keine Probleme, aber nicht alle Daten abrufbar.
+
+## Optional
+
+- [test.sh](https://github.com/wlanboy/kubernetes-volumes/blob/main/test.sh): baut im Namespace `volumes-test` gute und fehlerhafte Fälle für einen kind-Cluster mit `rancher.io/local-path` auf. Beachtet `KUBE_CONTEXT` und `NAMESPACE`.
+- [testdelete.sh](https://github.com/wlanboy/kubernetes-volumes/blob/main/testdelete.sh): entfernt alles, was `test.sh` angelegt hat, auch die clusterweiten PVs und StorageClasses
+- [pyproject.toml](https://github.com/wlanboy/kubernetes-volumes/blob/main/pyproject.toml): Abhängigkeiten und Entry Point `kubernetes-volumes`
